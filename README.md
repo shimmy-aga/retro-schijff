@@ -84,3 +84,8 @@ data/           # runtime JSON store (gitignored)
 ## License
 
 Private — © Schijff family.
+## Deployment
+
+CI builds `ghcr.io/shimmy-aga/retro-schijff` on every push to `main` (tags `sha-<commit>` and `main`).
+Staging (`tiny-mr-schijf-staging.optidigi.nl`) picks up each new build automatically; prod changes only
+through **promote** in the [Optidigi/infra](https://github.com/Optidigi/infra) repo.
