@@ -54,13 +54,8 @@ Runtime config lives in `data/db.json`. Key fields:
 
 ## Deployment
 
-Production runs via Docker Compose behind Traefik. Set the public hostname in `compose.yml` (`traefik.http.routers.*.rule=Host(...)`).
-
-```bash
-docker compose build && docker compose up -d
-```
-
-Data persists in `./data` (mounted volume) — back it up regularly.
+Deployed by the Optidigi infra repo (hostname, data path and secrets live there, not here). Data is the JSON
+store in `/app/data` inside the container. Releases: see below.
 
 ### Environment
 
