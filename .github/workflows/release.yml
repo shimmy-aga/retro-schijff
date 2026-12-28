@@ -25,6 +25,7 @@ permissions:
   contents: write # move the `stable` git tag
   packages: write # tag images in GHCR
   checks: read
+  actions: read
 
 concurrency:
   group: release
@@ -40,6 +41,7 @@ env:
 
 jobs:
   release:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -59,11 +61,16 @@ jobs:
           case $GITHUB_EVENT_NAME in
             schedule) auto=1; commit=$(git rev-parse origin/main) ;;
             push) auto=0; commit=$GITHUB_SHA ;;
-            *) auto=0; commit=$(git rev-parse "${INPUT_COMMIT:-origin/main}^{commit}") ;;
+            *) auto=0; commit=$(git rev-parse --verify --end-of-options "${INPUT_COMMIT:-origin/main}^{commit}") ;;
           esac
+          git merge-base --is-ancestor "$commit" origin/main || { say "Only commits on main can be released."; exit 1; }
           prev=$(git rev-parse -q --verify 'refs/tags/stable^{commit}' || true)
 
           if ((auto)); then
+            if git show-ref --verify --quiet refs/tags/release-hold; then
+              say "Automatic release paused after rollback. Release current main manually to resume."
+              exit 0
+            fi
             [[ -n $prev ]] || { say "No release yet: the first one is manual."; exit 0; }
             [[ $prev != "$commit" ]] || { say "Nothing new since the last release (${prev:0:7})."; exit 0; }
             git merge-base --is-ancestor "$prev" "$commit" || { say "main does not contain the last release: release by hand."; exit 0; }
@@ -78,11 +85,31 @@ jobs:
             [[ -z $not_green ]] || { say "CI on ${commit:0:7} is not green yet: $(tr '\n' ' ' <<<"$not_green")"; exit 0; }
           fi
 
+          # Require the latest main build of this exact commit, including for tags and rollback.
+          latest_run() {
+            local runs
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/image.yml/runs?branch=main&head_sha=$commit&per_page=100") || return 1
+            jq -er --arg sha "$commit" '
+              [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main"
+                and (.event == "push" or .event == "workflow_dispatch"))]
+              | max_by(.id) | select(.status == "completed" and .conclusion == "success") | .id' <<<"$runs"
+          }
+          run=$(latest_run) ||
+            { say "No successful current main image build for $commit. Select a qualified build. For older releases use the reviewed infra pin recovery procedure."; exit 1; }
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100")
+          jq -e '[.jobs[] | select(.name == "build")] | length == 1 and .[0].conclusion == "success"' <<<"$jobs" >/dev/null ||
+            { say "Required build job missing, skipped or failed in run $run."; exit 1; }
+          say "Verified $commit against image build $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+
           # Re-tag in the registry (no rebuild; the digest stays identical, which the server relies on).
           tag=${COMMIT_TAG//\{sha\}/$commit}
           accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
           # First check that every image exists for this commit, then tag them all.
-          mkdir -p m; i=0
+          work=$(mktemp -d "$RUNNER_TEMP/release.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          export GIT_DIR="$PWD/.git" GIT_WORK_TREE="$PWD"
+          cd "$work"
+          mkdir m; i=0
           for image in $IMAGES; do
             i=$((i+1)); repo=${image#ghcr.io/}
             token=$(curl -fsS -u "x:$GH_TOKEN" "https://ghcr.io/token?scope=repository:$repo:pull,push" | jq -r .token)
@@ -91,6 +118,22 @@ jobs:
             echo "$token" > "m/$i.token"
             echo "$image@$(grep -i '^docker-content-digest:' "m/$i.h" | cut -d' ' -f2 | tr -d '\r')" >> released
           done
+
+          # Compare the manifest we will actually PUT with the successful publisher's receipt.
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n "qualified-image-$commit" -D proof
+          current=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run")
+          attempt=$(jq -er --arg sha "$commit" 'select(.head_sha == $sha and .status == "completed" and .conclusion == "success") | .run_attempt' <<<"$current")
+          digest="sha256:$(sha256sum m/1.json | cut -d' ' -f1)"
+          [[ $(cat released) == "$IMAGES@$digest" ]]
+          jq -e --arg sha "$commit" --arg digest "$digest" --arg image "$IMAGES" --arg run "$run" --arg attempt "$attempt" '
+            .schemaVersion == 1 and .sourceSha == $sha and .digest == $digest and .image == $image
+            and .runId == $run and .runAttempt == $attempt' proof/qualification.json >/dev/null ||
+            { say "The publication receipt does not match the candidate. Release blocked."; exit 1; }
+
+          if (( !auto )) && [[ $commit != "$(git rev-parse origin/main)" ]]; then
+            git push -fq origin "$commit:refs/tags/release-hold"
+          fi
+          [[ $(latest_run) == "$run" ]] || { say "Build changed during qualification. Retry after CI finishes."; exit 1; }
           i=0
           for image in $IMAGES; do
             i=$((i+1)); repo=${image#ghcr.io/}
@@ -101,5 +144,8 @@ jobs:
 
           git tag -f stable "$commit"
           git push -fq origin refs/tags/stable
-          say "Released ${commit:0:7} as :stable$( ((auto)) && echo ' (automatic: Renovate updates only)'). Prod follows within ~5 minutes:"
+          if (( !auto )) && [[ $commit == "$(git rev-parse origin/main)" ]] && git show-ref --verify --quiet refs/tags/release-hold; then
+            git push -q origin :refs/tags/release-hold
+          fi
+          say "Released ${commit:0:7} as :stable$( ((auto)) && echo ' (automatic: Renovate updates only)'). Host approval and rollout verification pending:"
           sed 's/^/- /' released >> "$GITHUB_STEP_SUMMARY"

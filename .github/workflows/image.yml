@@ -4,13 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
-# A new push to a PR replaces its previous run; main runs always finish.
+# Keep the existing required "build" check and never skip it for a path filter.
 concurrency:
   group: image-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -18,36 +18,131 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.candidate.outputs.digest }}
+    services:
+      registry:
+        image: registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+        ports:
+          - "127.0.0.1:5000:5000"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install test dependencies
+        run: |
+          npm ci
+          npx --no-install playwright install --with-deps chromium --only-shell
+
+      - name: Test odds calculations
+        run: npm test
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Image name
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-          tags: |
-            type=sha,prefix=sha-,format=long
-            type=raw,value=main,enable={{is_default_branch}}
-
-      - if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - name: Build the candidate once
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=oci,dest=${{ runner.temp }}/candidate.tar
+          provenance: mode=min
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Load the candidate into the runner registry
+        id: candidate
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+          skopeo copy --all --preserve-digests --dest-tls-verify=false \
+            --digestfile "$RUNNER_TEMP/candidate.digest" \
+            "oci-archive:$RUNNER_TEMP/candidate.tar" docker://127.0.0.1:5000/candidate:test
+          digest=$(cat "$RUNNER_TEMP/candidate.digest")
+          [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          docker pull "127.0.0.1:5000/candidate@$digest"
+
+      - name: Test the final image and persisted data
+        env:
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: bash tests/verify-image.sh "127.0.0.1:5000/candidate@$CANDIDATE_DIGEST"
+
+      - name: Record test evidence
+        run: |
+          printf 'Image journey and persistence checks passed for %s.\n\nTested manifest %s.\n' \
+            "$GITHUB_SHA" "${{ steps.candidate.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand off the tested image
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/candidate.tar
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-${{ github.sha }}
+          path: ${{ runner.temp }}
+
+      - name: Publish the tested digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+          [[ $EXPECTED_DIGEST =~ ^sha256:[a-f0-9]{64}$ ]]
+          archive="oci-archive:$RUNNER_TEMP/candidate.tar"
+          actual_digest="sha256:$(skopeo inspect --raw "$archive" | sha256sum | cut -d' ' -f1)"
+          [[ $actual_digest == "$EXPECTED_DIGEST" ]]
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          skopeo copy --all --preserve-digests "$archive" "docker://$image:sha-$GITHUB_SHA"
+          published_digest="sha256:$(skopeo inspect --raw "docker://$image:sha-$GITHUB_SHA" | sha256sum | cut -d' ' -f1)"
+          [[ $published_digest == "$EXPECTED_DIGEST" ]]
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ $main_sha == "$GITHUB_SHA" ]]; then
+            skopeo copy --all --preserve-digests "docker://$image@$EXPECTED_DIGEST" "docker://$image:main"
+          fi
+          jq -n --arg sourceSha "$GITHUB_SHA" --arg image "$image" --arg digest "$EXPECTED_DIGEST" \
+            --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" \
+            '{schemaVersion: 1, sourceSha: $sourceSha, image: $image, digest: $digest, runId: $runId, runAttempt: $runAttempt}' \
+            > "$RUNNER_TEMP/qualification.json"
+
+      - name: Record the published candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualified-image-${{ github.sha }}
+          path: ${{ runner.temp }}/qualification.json
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Summarize qualification
+        run: |
+          jq -r '"Qualified candidate \(.sourceSha)\n\n- Published image \(.image)@\(.digest)"' \
+            "$RUNNER_TEMP/qualification.json" >> "$GITHUB_STEP_SUMMARY"
