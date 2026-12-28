@@ -92,7 +92,7 @@ Private — © Schijff family.
 
 ## Releases
 
-Merge to `main` and CI tests and builds the image. **Actions → release** (or a `v*` tag) puts it in production,
+Merge to `main` and CI tests and builds the image. **Actions → release** (or, for a new release, a `v*` tag) puts it in production,
 normally within about 10 minutes. To roll back, run it again with an older `commit`.
 On weekdays a single merged Renovate lockfile update is released by itself; a rollback pauses that until you release current `main`.
 [Releases, deploys and rollback](https://github.com/optidigi/infra#release-channels)

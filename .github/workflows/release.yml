@@ -136,7 +136,9 @@ jobs:
           done
 
           if (( !auto )) && [[ $commit != "$(git rev-parse origin/main)" ]]; then
-            git push -fq origin "$commit:refs/tags/release-hold"
+            # Only its existence matters. On main, because GitHub refuses this token a tag on a commit
+            # whose workflow files differ from main's.
+            git push -fq origin origin/main:refs/tags/release-hold
           fi
           [[ $(latest_run) == "$build" ]] || { say "The build changed during the release. Retry after CI finishes."; exit 1; }
           i=0
@@ -148,7 +150,9 @@ jobs:
           done
 
           git tag -f stable "$commit"
-          git push -fq origin refs/tags/stable
+          # Refused for the same kind of commit, so a rollback can end here with the images already released.
+          git push -fq origin refs/tags/stable ||
+            say "Released, but GitHub did not let this job move the git tag stable. Move it by hand: git push -f origin $commit:refs/tags/stable"
           if (( !auto )) && [[ $commit == "$(git rev-parse origin/main)" ]] && git show-ref --verify --quiet refs/tags/release-hold; then
             git push -q origin :refs/tags/release-hold
           fi
