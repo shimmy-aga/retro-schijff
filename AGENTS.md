@@ -12,4 +12,4 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 Keep the `image` workflow's `build` check on PRs, merge queue commits and `main`. It runs `npm test` and the final-image Deadlift save and reload check in `tests/verify-image.sh`. Use a disposable volume for `/app/data` and replace the container before verifying the saved score.
 
-Permanent staging currently follows `:main`. Temporary previews are planned for after cutover. Follow the [README](README.md#releases) and the [infra operator guide](https://github.com/optidigi/infra).
+After the permanent staging cutover, use the on-demand pilot for Retro. Follow the [README](README.md#on-demand-staging) for host status, approval and private preview instructions.

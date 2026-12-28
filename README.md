@@ -94,20 +94,42 @@ Private — © Schijff family.
 
 The `image` run summary reports the source commit and qualified manifest digest. The `qualified-image-<commit>` artifact records the same identity for release verification.
 
-**Staging candidates** come from `ghcr.io/shimmy-aga/retro-schijff:main`. Successful `main` builds publish `sha-<commit>`, and the current head updates `:main`. Production follows `:stable`. Use **Actions → release** or a `v*` tag to select a built commit. The same action takes an older eligible commit for rollback. [Infra release guide](https://github.com/optidigi/infra#release-channels)
+Successful `main` builds publish `sha-<commit>`, and the current head updates `:main`.
+Production follows `:stable`. Use **Actions → release** or a `v*` tag to select
+a built commit. The release action also takes an older eligible commit for rollback.
+[Infra release guide](https://github.com/optidigi/infra#release-channels)
 
-**Temporary previews after cutover** are planned. Once enabled for Retro Schijff, open **Infra → Actions → Staging → Start**, choose `retro-schijff` and a qualified candidate, then follow the approved host access instructions. A blank candidate selects the latest qualified `main` build. The default lifetime is four hours and the maximum is 24 hours. Use **Stop** to end a session early. Use synthetic scores and wishes in the disposable session. [Infra operator guide](https://github.com/optidigi/infra)
+### On-demand staging
 
+[Infra #129](https://github.com/optidigi/infra/pull/129) retires permanent staging
+once the approved incremental sync removes the old Compose project. Check
+`bin/status`, `last-sync.json` and the host's running and stopped Compose inventory
+to confirm the cutover. [Infra rollout guide](https://github.com/optidigi/infra/blob/main/docs/staging-rollout.md)
+
+In [Infra → Actions → Staging](https://github.com/optidigi/infra/actions/workflows/staging.yml),
+dispatch **Start** on `main` for `retro-schijff` with a full qualified commit SHA.
+A blank candidate resolves the latest qualified build once. Leave the session
+field blank. The lifetime defaults to four hours, with a 24-hour maximum.
+Start and Stop each need separate host approval. From the installed
+`/opt/staging-pilot` directory on the host, run `python3 -B -m staging.approve status`
+as root. Check for `ready` and confirm the session matches the Start run ID
+and has the expected UTC expiry. Dispatch **Stop** with that session ID to end
+early, then verify removal in the host journal.
+[Pilot operator guide](https://github.com/optidigi/infra/blob/main/docs/staging-pilot.md)
+
+Use the approved private SSH preview for browser testing and synthetic scores
+and wishes. The single shared slot is disposable. Data disappears on stop
+or expiry, and the session stays on the selected digest until it ends.
 
 ### Deployment approval
 
 After the [infra host approval switch](https://github.com/optidigi/infra/blob/main/docs/host-approval.md),
 publishing a channel proposes an update. An operator approves the exact infra revision
 before the server deploys it. Verify the running digest and the live application.
+From outside the host, run `bin/verify-live retro-schijff` from the infra checkout.
 Use the release action on main for rollback to a commit with a valid receipt.
 For historical or expired receipts, freeze tracking and recover the recorded
 last-good pins through a reviewed infra change. Never rerun an old release workflow.
 Releasing an older commit sets the release-hold tag. A manual release of current main clears it and allows scheduled updates to resume.
 
-The production-only tracker leaves retained staging stacks at their reviewed pins.
 At 09:00 UTC on weekdays, automatic promotion requires one signed, merged Renovate change to `package-lock.json` directly above stable, successful checks and no rollback hold. Other updates need a manual release.
