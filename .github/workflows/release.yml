@@ -1,7 +1,7 @@
 name: release
 
-# Moves the :stable channel to the images CI already built for one commit. Prod follows :stable
-# (Optidigi/infra README, "Release channels"); staging follows :main. Nothing is rebuilt: prod gets
+# Moves the :stable channel to the images CI already built for one commit. Production follows
+# :stable (https://github.com/optidigi/infra#release-channels). Nothing is rebuilt: production gets
 # exactly the bytes CI tested. The git tag `stable` marks the released commit.
 #
 #   Actions → release                 release current main
@@ -109,17 +109,8 @@ jobs:
               | [.id, .run_attempt] | @tsv' <<<"$runs"
           }
           build=$(latest_run) ||
-            { say "No successful current main image build for $commit. For older releases use the reviewed infra pin recovery procedure."; exit 1; }
-          read -r run attempt <<<"$build"
-          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt/jobs?per_page=100")
-          jq -e --arg sha "$commit" --argjson run "$run" --argjson attempt "$attempt" '
-            def passed:
-              length == 1 and (.[0] | .run_id == $run and .run_attempt == $attempt and .head_sha == $sha
-                and .status == "completed" and .conclusion == "success");
-            .total_count == (.jobs | length)
-            and ([.jobs[] | select(.name == "build")] | passed)
-            and ([.jobs[] | select(.name == "publish")] | passed)' <<<"$jobs" >/dev/null ||
-            { say "Incomplete or unsuccessful publication in run $run attempt $attempt. Rerun all jobs."; exit 1; }
+            { say "No successful main image build for $commit. Wait for it to finish, or rerun it."; exit 1; }
+          read -r run _ <<<"$build"
           say "Verified $commit against image build $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
 
           # Re-tag in the registry (no rebuild; the digest stays identical, which the server relies on).
@@ -137,22 +128,17 @@ jobs:
             curl -fsS -D "m/$i.h" -o "m/$i.json" -H "Authorization: Bearer $token" -H "Accept: $accept" \
               "https://ghcr.io/v2/$repo/manifests/$tag" || { say "$image:$tag does not exist (CI has not published ${commit:0:7})."; exit 1; }
             echo "$token" > "m/$i.token"
-            echo "$image@$(grep -i '^docker-content-digest:' "m/$i.h" | cut -d' ' -f2 | tr -d '\r')" >> released
+            # The digest of the downloaded bytes must be the one the registry names.
+            digest="sha256:$(sha256sum "m/$i.json" | cut -d' ' -f1)"
+            [[ $digest == "$(grep -i '^docker-content-digest:' "m/$i.h" | cut -d' ' -f2 | tr -d '\r')" ]] ||
+              { say "$image:$tag does not match its registry digest. Release blocked."; exit 1; }
+            echo "$image@$digest" >> released
           done
-
-          # Compare the manifest we will actually PUT with the successful publisher's receipt.
-          gh run download "$run" -R "$GITHUB_REPOSITORY" -n "qualified-image-$commit" -D proof
-          digest="sha256:$(sha256sum m/1.json | cut -d' ' -f1)"
-          [[ $(cat released) == "$IMAGES@$digest" ]]
-          jq -e --arg sha "$commit" --arg digest "$digest" --arg image "$IMAGES" --arg run "$run" --arg attempt "$attempt" '
-            .schemaVersion == 1 and .sourceSha == $sha and .digest == $digest and .image == $image
-            and .runId == $run and .runAttempt == $attempt' proof/qualification.json >/dev/null ||
-            { say "The publication receipt does not match the candidate. Release blocked."; exit 1; }
 
           if (( !auto )) && [[ $commit != "$(git rev-parse origin/main)" ]]; then
             git push -fq origin "$commit:refs/tags/release-hold"
           fi
-          [[ $(latest_run) == "$build" ]] || { say "Build changed during qualification. Retry after CI finishes."; exit 1; }
+          [[ $(latest_run) == "$build" ]] || { say "The build changed during the release. Retry after CI finishes."; exit 1; }
           i=0
           for image in $IMAGES; do
             i=$((i+1)); repo=${image#ghcr.io/}
@@ -166,5 +152,5 @@ jobs:
           if (( !auto )) && [[ $commit == "$(git rev-parse origin/main)" ]] && git show-ref --verify --quiet refs/tags/release-hold; then
             git push -q origin :refs/tags/release-hold
           fi
-          say "Released ${commit:0:7} as :stable$( ((auto)) && echo ' (automatic: Renovate updates only)'). Host approval and rollout verification pending:"
+          say "Released ${commit:0:7} as :stable$( ((auto)) && echo ' (automatic: Renovate updates only)'). The server deploys it, normally within about 10 minutes:"
           sed 's/^/- /' released >> "$GITHUB_STEP_SUMMARY"

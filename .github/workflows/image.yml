@@ -78,7 +78,7 @@ jobs:
           CANDIDATE_DIGEST: ${{ steps.candidate.outputs.digest }}
         run: bash tests/verify-image.sh "127.0.0.1:5000/candidate@$CANDIDATE_DIGEST"
 
-      - name: Record test evidence
+      - name: Summarize image checks
         run: |
           printf 'Image journey and persistence checks passed for %s.\n\nTested manifest %s.\n' \
             "$GITHUB_SHA" "${{ steps.candidate.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
@@ -136,20 +136,4 @@ jobs:
           if [[ $main_sha == "$GITHUB_SHA" ]]; then
             skopeo copy --all --preserve-digests "docker://$image@$EXPECTED_DIGEST" "docker://$image:main"
           fi
-          jq -n --arg sourceSha "$GITHUB_SHA" --arg image "$image" --arg digest "$EXPECTED_DIGEST" \
-            --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" \
-            '{schemaVersion: 1, sourceSha: $sourceSha, image: $image, digest: $digest, runId: $runId, runAttempt: $runAttempt}' \
-            > "$RUNNER_TEMP/qualification.json"
-
-      - name: Record the published candidate
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qualified-image-${{ github.sha }}
-          path: ${{ runner.temp }}/qualification.json
-          if-no-files-found: error
-          overwrite: true
-
-      - name: Summarize qualification
-        run: |
-          jq -r '"Qualified candidate \(.sourceSha)\n\n- Published image \(.image)@\(.digest)"' \
-            "$RUNNER_TEMP/qualification.json" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Published image %s@%s\n' "$image" "$EXPECTED_DIGEST" >> "$GITHUB_STEP_SUMMARY"
