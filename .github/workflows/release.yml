@@ -86,11 +86,15 @@ jobs:
           fi
 
           # Require the latest main build of this exact commit, including for tags and rollback.
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/image.yml/runs?branch=main&head_sha=$commit&per_page=100")
-          run=$(jq -er --arg sha "$commit" '
-            [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main"
-              and (.event == "push" or .event == "workflow_dispatch"))]
-            | max_by(.id) | select(.status == "completed" and .conclusion == "success") | .id' <<<"$runs") ||
+          latest_run() {
+            local runs
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/image.yml/runs?branch=main&head_sha=$commit&per_page=100") || return 1
+            jq -er --arg sha "$commit" '
+              [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main"
+                and (.event == "push" or .event == "workflow_dispatch"))]
+              | max_by(.id) | select(.status == "completed" and .conclusion == "success") | .id' <<<"$runs"
+          }
+          run=$(latest_run) ||
             { say "No successful current main image build for $commit. Select a qualified build. For older releases use the reviewed infra pin recovery procedure."; exit 1; }
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100")
           jq -e '[.jobs[] | select(.name == "build")] | length == 1 and .[0].conclusion == "success"' <<<"$jobs" >/dev/null ||
@@ -129,6 +133,7 @@ jobs:
           if (( !auto )) && [[ $commit != "$(git rev-parse origin/main)" ]]; then
             git push -fq origin "$commit:refs/tags/release-hold"
           fi
+          [[ $(latest_run) == "$run" ]] || { say "Build changed during qualification. Retry after CI finishes."; exit 1; }
           i=0
           for image in $IMAGES; do
             i=$((i+1)); repo=${image#ghcr.io/}
