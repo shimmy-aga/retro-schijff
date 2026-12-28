@@ -7,8 +7,9 @@ name: release
 #   Actions → release                 release current main
 #   Actions → release, commit=<sha>   release that commit (an older one = rollback)
 #   git push origin v1.2.3            release the tagged commit
-#   weekdays 10:00                    one verified, merged Renovate package-lock.json update
-#                                     directly on stable, with green CI
+#   by itself                         each main commit whose "image" workflow run on push passed
+#
+# Releasing an older commit by hand pauses automatic releases until current main is released by hand.
 on:
   workflow_dispatch:
     inputs:
@@ -18,19 +19,20 @@ on:
         default: ""
   push:
     tags: ["v*"]
-  schedule:
-    - cron: "0 9 * * 1-5"
+  workflow_run:
+    workflows: ["image"]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: write # move the `stable` git tag
   packages: write # tag images in GHCR
-  checks: read
-  pull-requests: read
   actions: read
 
 concurrency:
   group: release
   cancel-in-progress: false
+  queue: max # an automatic run must not replace a waiting manual release or rollback
 
 env:
   # Every image of this app, all built from one commit. They are released together.
@@ -42,7 +44,12 @@ env:
 
 jobs:
   release:
-    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    # workflow_run has write access: only pushes to main of this repository, never a pull request or fork.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -54,11 +61,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_COMMIT: ${{ inputs.commit }}
+          BUILT_COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
 
           case $GITHUB_EVENT_NAME in
+            workflow_run) auto=1; commit=$BUILT_COMMIT ;;
             schedule) auto=1; commit=$(git rev-parse origin/main) ;;
             push) auto=0; commit=$GITHUB_SHA ;;
             *) auto=0; commit=$(git rev-parse --verify --end-of-options "${INPUT_COMMIT:-origin/main}^{commit}") ;;
@@ -72,21 +81,21 @@ jobs:
               exit 0
             fi
             [[ -n $prev ]] || { say "No release yet: the first one is manual."; exit 0; }
-            [[ $prev != "$commit" ]] || { say "Nothing new since the last release (${prev:0:7})."; exit 0; }
-            [[ $commit == "$GITHUB_SHA" ]] || { say "main moved since scheduling. Wait for the next run."; exit 0; }
-            change=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit")
-            jq -e --arg sha "$commit" --arg base "$prev" '
-              .sha == $sha and [.parents[].sha] == [$base] and .commit.verification.verified == true
-              and .author.id == 29139614 and (.files | length) == 1
-              and .files[0].filename == "package-lock.json" and .files[0].status == "modified"' <<<"$change" >/dev/null ||
-              { say "Expected one signed Renovate lockfile update directly on stable. Release by hand."; exit 0; }
-            prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls")
-            jq -e --arg sha "$commit" '
-              length == 1 and .[0].user.id == 29139614 and .[0].merged_at
-              and .[0].base.ref == "main" and .[0].merge_commit_sha == $sha' <<<"$prs" >/dev/null ||
-              { say "Expected one merged Renovate PR to main. Release by hand."; exit 0; }
-            if [[ -n $MANUAL_PATHS ]] && git diff --name-only "$prev" "$commit" | grep -qE "$MANUAL_PATHS"; then
+            [[ $commit == "$(git rev-parse origin/main)" ]] ||
+              { say "main has moved past ${commit:0:7}: the newer build releases itself."; exit 0; }
+            [[ $prev != "$commit" ]] || { say "${commit:0:7} is already released."; exit 0; }
+            git merge-base --is-ancestor "$prev" "$commit" ||
+              { say "stable (${prev:0:7}) is not an ancestor of ${commit:0:7}: release by hand."; exit 0; }
+            changed=$(git diff --name-only --no-renames "$prev" "$commit")
+            if [[ -n $MANUAL_PATHS ]] && grep -qE "$MANUAL_PATHS" <<<"$changed"; then
               say "Changes under MANUAL_PATHS since ${prev:0:7}: release by hand."; exit 0
+            fi
+          fi
+          # A scheduled release also needs every commit since the last one from Renovate, and every check green.
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            authors=$(git log --format=%ae "$prev..$commit")
+            if grep -qvxF '29139614+renovate[bot]@users.noreply.github.com' <<<"$authors"; then
+              say "Not every commit since ${prev:0:7} is from Renovate: release by hand."; exit 0
             fi
             # Every check on the commit must have finished green (this release job itself excluded).
             not_green=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$commit/check-runs" \
@@ -156,5 +165,5 @@ jobs:
           if (( !auto )) && [[ $commit == "$(git rev-parse origin/main)" ]] && git show-ref --verify --quiet refs/tags/release-hold; then
             git push -q origin :refs/tags/release-hold
           fi
-          say "Released ${commit:0:7} as :stable$( ((auto)) && echo ' (automatic: Renovate updates only)'). The server deploys it, normally within about 10 minutes:"
+          say "Released ${commit:0:7} as :stable$( ((auto)) && echo ' (automatic)'). The server deploys it, normally within about 10 minutes:"
           sed 's/^/- /' released >> "$GITHUB_STEP_SUMMARY"

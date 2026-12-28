@@ -12,4 +12,4 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 Keep the `image` workflow's `build` check on PRs, merge queue commits and `main`. It runs `npm test` and the final-image Deadlift save and reload check in `tests/verify-image.sh`. Use a disposable volume for `/app/data` and replace the container before verifying the saved score.
 
-To try Retro by hand, run it locally from this repo. Releasing and rollback are in the [README](README.md#releases).
+To try Retro by hand, run it locally from this repo. Merging to `main` releases to production by itself; releases and rollback are in the [README](README.md#releases).
