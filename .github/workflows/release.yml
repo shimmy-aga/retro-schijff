@@ -7,8 +7,8 @@ name: release
 #   Actions → release                 release current main
 #   Actions → release, commit=<sha>   release that commit (an older one = rollback)
 #   git push origin v1.2.3            release the tagged commit
-#   weekdays 10:00                    release main by itself, but only when every commit since the last
-#                                     release came from Renovate and CI on it is green
+#   weekdays 10:00                    one verified, merged Renovate package-lock.json update
+#                                     directly on stable, with green CI
 on:
   workflow_dispatch:
     inputs:
@@ -25,6 +25,7 @@ permissions:
   contents: write # move the `stable` git tag
   packages: write # tag images in GHCR
   checks: read
+  pull-requests: read
   actions: read
 
 concurrency:
@@ -56,7 +57,6 @@ jobs:
         run: |
           set -euo pipefail
           say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
-          renovate='29139614+renovate[bot]@users.noreply.github.com'
 
           case $GITHUB_EVENT_NAME in
             schedule) auto=1; commit=$(git rev-parse origin/main) ;;
@@ -73,9 +73,18 @@ jobs:
             fi
             [[ -n $prev ]] || { say "No release yet: the first one is manual."; exit 0; }
             [[ $prev != "$commit" ]] || { say "Nothing new since the last release (${prev:0:7})."; exit 0; }
-            git merge-base --is-ancestor "$prev" "$commit" || { say "main does not contain the last release: release by hand."; exit 0; }
-            others=$(git log --format='%ae' "$prev..$commit" | grep -vxF "$renovate" || true)
-            [[ -z $others ]] || { say "Not only Renovate updates since ${prev:0:7}: release by hand."; exit 0; }
+            [[ $commit == "$GITHUB_SHA" ]] || { say "main moved since scheduling. Wait for the next run."; exit 0; }
+            change=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit")
+            jq -e --arg sha "$commit" --arg base "$prev" '
+              .sha == $sha and [.parents[].sha] == [$base] and .commit.verification.verified == true
+              and .author.id == 29139614 and (.files | length) == 1
+              and .files[0].filename == "package-lock.json" and .files[0].status == "modified"' <<<"$change" >/dev/null ||
+              { say "Expected one signed Renovate lockfile update directly on stable. Release by hand."; exit 0; }
+            prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls")
+            jq -e --arg sha "$commit" '
+              length == 1 and .[0].user.id == 29139614 and .[0].merged_at
+              and .[0].base.ref == "main" and .[0].merge_commit_sha == $sha' <<<"$prs" >/dev/null ||
+              { say "Expected one merged Renovate PR to main. Release by hand."; exit 0; }
             if [[ -n $MANUAL_PATHS ]] && git diff --name-only "$prev" "$commit" | grep -qE "$MANUAL_PATHS"; then
               say "Changes under MANUAL_PATHS since ${prev:0:7}: release by hand."; exit 0
             fi
@@ -89,16 +98,28 @@ jobs:
           latest_run() {
             local runs
             runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/image.yml/runs?branch=main&head_sha=$commit&per_page=100") || return 1
-            jq -er --arg sha "$commit" '
-              [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main"
-                and (.event == "push" or .event == "workflow_dispatch"))]
-              | max_by(.id) | select(.status == "completed" and .conclusion == "success") | .id' <<<"$runs"
+            jq -er --arg sha "$commit" --arg repo "$GITHUB_REPOSITORY" '
+              select(.total_count == (.workflow_runs | length))
+              | [.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]
+              | max_by(.id) | select(.head_sha == $sha and .head_branch == "main"
+                and .path == ".github/workflows/image.yml"
+                and (.head_repository.full_name | ascii_downcase) == ($repo | ascii_downcase)
+                and .status == "completed" and .conclusion == "success"
+                and (.id | numbers > 0) and (.run_attempt | numbers > 0))
+              | [.id, .run_attempt] | @tsv' <<<"$runs"
           }
-          run=$(latest_run) ||
-            { say "No successful current main image build for $commit. Select a qualified build. For older releases use the reviewed infra pin recovery procedure."; exit 1; }
-          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100")
-          jq -e '[.jobs[] | select(.name == "build")] | length == 1 and .[0].conclusion == "success"' <<<"$jobs" >/dev/null ||
-            { say "Required build job missing, skipped or failed in run $run."; exit 1; }
+          build=$(latest_run) ||
+            { say "No successful current main image build for $commit. For older releases use the reviewed infra pin recovery procedure."; exit 1; }
+          read -r run attempt <<<"$build"
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt/jobs?per_page=100")
+          jq -e --arg sha "$commit" --argjson run "$run" --argjson attempt "$attempt" '
+            def passed:
+              length == 1 and (.[0] | .run_id == $run and .run_attempt == $attempt and .head_sha == $sha
+                and .status == "completed" and .conclusion == "success");
+            .total_count == (.jobs | length)
+            and ([.jobs[] | select(.name == "build")] | passed)
+            and ([.jobs[] | select(.name == "publish")] | passed)' <<<"$jobs" >/dev/null ||
+            { say "Incomplete or unsuccessful publication in run $run attempt $attempt. Rerun all jobs."; exit 1; }
           say "Verified $commit against image build $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
 
           # Re-tag in the registry (no rebuild; the digest stays identical, which the server relies on).
@@ -121,8 +142,6 @@ jobs:
 
           # Compare the manifest we will actually PUT with the successful publisher's receipt.
           gh run download "$run" -R "$GITHUB_REPOSITORY" -n "qualified-image-$commit" -D proof
-          current=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run")
-          attempt=$(jq -er --arg sha "$commit" 'select(.head_sha == $sha and .status == "completed" and .conclusion == "success") | .run_attempt' <<<"$current")
           digest="sha256:$(sha256sum m/1.json | cut -d' ' -f1)"
           [[ $(cat released) == "$IMAGES@$digest" ]]
           jq -e --arg sha "$commit" --arg digest "$digest" --arg image "$IMAGES" --arg run "$run" --arg attempt "$attempt" '
@@ -133,7 +152,7 @@ jobs:
           if (( !auto )) && [[ $commit != "$(git rev-parse origin/main)" ]]; then
             git push -fq origin "$commit:refs/tags/release-hold"
           fi
-          [[ $(latest_run) == "$run" ]] || { say "Build changed during qualification. Retry after CI finishes."; exit 1; }
+          [[ $(latest_run) == "$build" ]] || { say "Build changed during qualification. Retry after CI finishes."; exit 1; }
           i=0
           for image in $IMAGES; do
             i=$((i+1)); repo=${image#ghcr.io/}
