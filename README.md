@@ -94,7 +94,7 @@ Private — © Schijff family.
 
 The `image` run summary reports the source commit and qualified manifest digest. The `qualified-image-<commit>` artifact records the same identity for release verification.
 
-**Current staging** follows `ghcr.io/shimmy-aga/retro-schijff:main`. Successful `main` builds publish `sha-<commit>`, and the current head updates `:main`. Production follows `:stable`. Use **Actions → release** or a `v*` tag to select a built commit. The same action takes an older eligible commit for rollback. [Infra release guide](https://github.com/optidigi/infra#release-channels)
+**Staging candidates** come from `ghcr.io/shimmy-aga/retro-schijff:main`. Successful `main` builds publish `sha-<commit>`, and the current head updates `:main`. Production follows `:stable`. Use **Actions → release** or a `v*` tag to select a built commit. The same action takes an older eligible commit for rollback. [Infra release guide](https://github.com/optidigi/infra#release-channels)
 
 **Temporary previews after cutover** are planned. Once enabled for Retro Schijff, open **Infra → Actions → Staging → Start**, choose `retro-schijff` and a qualified candidate, then follow the approved host access instructions. A blank candidate selects the latest qualified `main` build. The default lifetime is four hours and the maximum is 24 hours. Use **Stop** to end a session early. Use synthetic scores and wishes in the disposable session. [Infra operator guide](https://github.com/optidigi/infra)
 
@@ -108,3 +108,6 @@ Use the release action on main for rollback to a commit with a valid receipt.
 For historical or expired receipts, freeze tracking and recover the recorded
 last-good pins through a reviewed infra change. Never rerun an old release workflow.
 Releasing an older commit sets the release-hold tag. A manual release of current main clears it and allows scheduled updates to resume.
+
+The production-only tracker leaves retained staging stacks at their reviewed pins.
+At 09:00 UTC on weekdays, automatic promotion requires one signed, merged Renovate change to `package-lock.json` directly above stable, successful checks and no rollback hold. Other updates need a manual release.
