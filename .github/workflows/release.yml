@@ -25,6 +25,7 @@ permissions:
   contents: write # move the `stable` git tag
   packages: write # tag images in GHCR
   checks: read
+  actions: read
 
 concurrency:
   group: release
@@ -40,6 +41,7 @@ env:
 
 jobs:
   release:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -59,8 +61,9 @@ jobs:
           case $GITHUB_EVENT_NAME in
             schedule) auto=1; commit=$(git rev-parse origin/main) ;;
             push) auto=0; commit=$GITHUB_SHA ;;
-            *) auto=0; commit=$(git rev-parse "${INPUT_COMMIT:-origin/main}^{commit}") ;;
+            *) auto=0; commit=$(git rev-parse --verify --end-of-options "${INPUT_COMMIT:-origin/main}^{commit}") ;;
           esac
+          git merge-base --is-ancestor "$commit" origin/main || { say "Only commits on main can be released."; exit 1; }
           prev=$(git rev-parse -q --verify 'refs/tags/stable^{commit}' || true)
 
           if ((auto)); then
@@ -77,6 +80,18 @@ jobs:
               --jq ".check_runs[] | select(.name != \"$GITHUB_JOB\") | select(.status != \"completed\" or (.conclusion | IN(\"success\",\"skipped\",\"neutral\") | not)) | .name")
             [[ -z $not_green ]] || { say "CI on ${commit:0:7} is not green yet: $(tr '\n' ' ' <<<"$not_green")"; exit 0; }
           fi
+
+          # Require the latest main build of this exact commit, including for tags and rollback.
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/image.yml/runs?branch=main&head_sha=$commit&per_page=100")
+          run=$(jq -er --arg sha "$commit" '
+            [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main"
+              and (.event == "push" or .event == "workflow_dispatch"))]
+            | max_by(.id) | select(.status == "completed" and .conclusion == "success") | .id' <<<"$runs") ||
+            { say "No successful current main image build for $commit. Run image.yml on main first."; exit 1; }
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100")
+          jq -e '[.jobs[] | select(.name == "build")] | length == 1 and .[0].conclusion == "success"' <<<"$jobs" >/dev/null ||
+            { say "Required build job missing, skipped or failed in run $run."; exit 1; }
+          say "Verified $commit against image build $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
 
           # Re-tag in the registry (no rebuild; the digest stays identical, which the server relies on).
           tag=${COMMIT_TAG//\{sha\}/$commit}
@@ -101,5 +116,5 @@ jobs:
 
           git tag -f stable "$commit"
           git push -fq origin refs/tags/stable
-          say "Released ${commit:0:7} as :stable$( ((auto)) && echo ' (automatic: Renovate updates only)'). Prod follows within ~5 minutes:"
+          say "Released ${commit:0:7} as :stable$( ((auto)) && echo ' (automatic: Renovate updates only)'). Production rollout pending verification:"
           sed 's/^/- /' released >> "$GITHUB_STEP_SUMMARY"
