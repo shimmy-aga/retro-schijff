@@ -22,7 +22,8 @@ start() {
   docker run --detach --pull=never --name "$container" \
     --publish 127.0.0.1::3000 --mount "type=volume,source=$volume,target=/app/data" "$image"
   base_url="http://$(docker port "$container" 3000/tcp)"
-  curl --silent --show-error --fail --max-time 2 --retry 30 --retry-connrefused \
+  # Docker can reset the first connection before Next.js starts listening.
+  curl --silent --show-error --fail --max-time 2 --retry 30 --retry-all-errors --retry-max-time 30 \
     --retry-delay 1 "$base_url/api/scores" >/dev/null
 }
 
