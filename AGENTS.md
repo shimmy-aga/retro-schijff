@@ -7,3 +7,9 @@ This version has breaking changes — APIs, conventions, and file structure may 
 This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
 
 <!-- END:nextjs-agent-rules -->
+
+## Release checks
+
+Keep the `image` workflow's `build` check on PRs, merge queue commits and `main`. It runs `npm test` and the final-image Deadlift save and reload check in `tests/verify-image.sh`. Use a disposable volume for `/app/data` and replace the container before verifying the saved score.
+
+Permanent staging currently follows `:main`. Temporary previews are planned for after cutover. Follow the [README](README.md#releases) and the [infra operator guide](https://github.com/optidigi/infra).
